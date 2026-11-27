@@ -1,0 +1,8 @@
+{
+  "name": "Depto Orlando - Súper y Menús",
+  "description": "Planificador inteligente de compras en Walmart, menús por bloques, mochila de parques, buzón de antojos y caja común dividida en 4 para Lorena, Celia, Máximo y Renato en Celebration Suites, Orlando.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

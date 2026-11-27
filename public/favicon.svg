@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0071DC" />
+      <stop offset="100%" stop-color="#004494" />
+    </linearGradient>
+    <linearGradient id="sparkGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFE066" />
+      <stop offset="100%" stop-color="#FFC220" />
+    </linearGradient>
+    <linearGradient id="baguetteGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+  </defs>
+
+  <!-- Vibrant rounded app icon background -->
+  <rect width="512" height="512" rx="116" fill="url(#bgGrad)" />
+
+  <!-- Subtle sunlit radial highlight -->
+  <circle cx="385" cy="120" r="145" fill="#38BDF8" fill-opacity="0.18" />
+
+  <!-- Magical Disney-style sparkle stars (golden yellow) -->
+  <path
+    d="M398 66L406.5 93.5L434 102L406.5 110.5L398 138L389.5 110.5L362 102L389.5 93.5L398 66Z"
+    fill="url(#sparkGrad)"
+  />
+  <path
+    d="M126 98L131 114L147 119L131 124L126 140L121 124L105 119L121 114L126 98Z"
+    fill="#FFE066"
+    fill-opacity="0.95"
+  />
+  <circle cx="432" cy="158" r="8" fill="#FFC220" />
+  <circle cx="94" cy="166" r="6" fill="#7DD3FC" />
+
+  <!-- Groceries overflowing from the shopping cart -->
+  <!-- Fresh salad greens / leafy bunch -->
+  <circle cx="206" cy="186" r="34" fill="#22C55E" />
+  <circle cx="236" cy="176" r="30" fill="#4ADE80" />
+  <circle cx="186" cy="204" r="24" fill="#16A34A" />
+
+  <!-- Golden French bread / Garlic bread -->
+  <rect
+    x="248"
+    y="134"
+    width="56"
+    height="108"
+    rx="28"
+    transform="rotate(20 276 188)"
+    fill="url(#baguetteGrad)"
+  />
+  <path
+    d="M276 154L296 164M268 176L288 186"
+    stroke="#FEF3C7"
+    stroke-width="6"
+    stroke-linecap="round"
+  />
+
+  <!-- Crisp red apple / fruit -->
+  <circle cx="332" cy="198" r="30" fill="#FB7185" />
+  <circle cx="342" cy="190" r="10" fill="#FDA4AF" fill-opacity="0.7" />
+  <path
+    d="M332 168C334 156 344 150 352 152"
+    stroke="#86EFAC"
+    stroke-width="7"
+    stroke-linecap="round"
+  />
+
+  <!-- Yellow snack box peeking out -->
+  <rect
+    x="212"
+    y="186"
+    width="68"
+    height="58"
+    rx="12"
+    transform="rotate(-8 246 215)"
+    fill="#FFC220"
+  />
+  <rect
+    x="224"
+    y="198"
+    width="44"
+    height="10"
+    rx="5"
+    transform="rotate(-8 246 203)"
+    fill="#FFFFFF"
+    fill-opacity="0.85"
+  />
+
+  <!-- Modern white & golden shopping cart -->
+  <!-- Cart basket body -->
+  <path
+    d="M150 214H388C398 214 405 223 402 233L374 334C371 344 362 350 352 350H194C183 350 174 342 172 332L144 176H104"
+    stroke="#FFFFFF"
+    stroke-width="22"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    fill="#FFFFFF"
+    fill-opacity="0.16"
+  />
+
+  <!-- Cart basket crisp grid accents -->
+  <path
+    d="M174 260H384M184 304H370"
+    stroke="#FFFFFF"
+    stroke-width="12"
+    stroke-linecap="round"
+    stroke-opacity="0.9"
+  />
+  <path
+    d="M236 220L244 344M314 220L306 344"
+    stroke="#FFFFFF"
+    stroke-width="12"
+    stroke-linecap="round"
+    stroke-opacity="0.85"
+  />
+
+  <!-- Cart handle golden tip -->
+  <circle cx="102" cy="176" r="14" fill="#FFC220" />
+
+  <!-- Cart base bar -->
+  <path
+    d="M196 350L188 378C186 385 191 392 199 392H362"
+    stroke="#FFFFFF"
+    stroke-width="18"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Cart wheels with bright yellow hubs -->
+  <circle cx="218" cy="422" r="28" fill="#FFFFFF" />
+  <circle cx="218" cy="422" r="13" fill="#FFC220" />
+
+  <circle cx="344" cy="422" r="28" fill="#FFFFFF" />
+  <circle cx="344" cy="422" r="13" fill="#FFC220" />
+</svg>

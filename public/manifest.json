@@ -1,0 +1,17 @@
+{
+  "short_name": "Súper & Morfi",
+  "name": "Súper & Morfi Disney",
+  "description": "Planificador de compras en Walmart, menús por bloques, mochila de parques, antojos y caja común para Celia, Máximo, Renato y Lorena.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F9FA",
+  "theme_color": "#0057B8",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
