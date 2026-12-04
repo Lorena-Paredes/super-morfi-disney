@@ -8,19 +8,14 @@ import React, {
   useState,
 } from 'react';
 import {
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  type User,
-} from 'firebase/auth';
-import {
-  arrayUnion,
+  collection,
+  deleteDoc,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   serverTimestamp,
   setDoc,
-  updateDoc,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -31,15 +26,14 @@ import {
   INITIAL_SHOPPING_LIST,
 } from '../data/initialData';
 import {
-  auth,
+  COLLECTIONS,
   db,
-  generateHouseholdId,
-  generateJoinCode,
-  googleProvider,
-  handleFirestoreError,
+  FIREBASE_PROJECT_ID,
   isFirebaseConfigured,
+  logFirestoreError,
   OperationType,
-  sanitizeModuleItems,
+  sanitizeDocumentData,
+  testFirestoreConnection,
 } from './firebase';
 import {
   CatalogItem,
@@ -55,7 +49,15 @@ import {
 import { aggregateBlockItems } from './calculations';
 import { inferYieldLabel } from './units';
 
-type ModuleName = 'blocks' | 'catalog' | 'cravings' | 'shopping' | 'expenses';
+type CollectionKey = 'blocks' | 'catalog' | 'cravings' | 'shopping' | 'expenses';
+
+const COLLECTION_NAMES: Record<CollectionKey, string> = {
+  shopping: COLLECTIONS.shopping,
+  cravings: COLLECTIONS.cravings,
+  expenses: COLLECTIONS.expenses,
+  blocks: COLLECTIONS.blocks,
+  catalog: COLLECTIONS.catalog,
+};
 
 const STORAGE_KEYS = {
   blocks: 'depto_orlando_blocks_v1',
@@ -96,12 +98,60 @@ function writeLocal<T>(key: string, value: T): void {
   }
 }
 
-export interface HouseholdInfo {
-  id: string;
-  name: string;
-  joinCode: string;
-  ownerId: string;
-  memberCount: number;
+type StoredRecord<T> = T & { _sortOrder?: number };
+
+function stripMetaFields<T extends { id: string }>(raw: Record<string, unknown>, docId: string): {
+  item: T;
+  sortOrder: number | undefined;
+} {
+  const { _sortOrder, updatedAt: _u, ...rest } = raw;
+  const sortOrder = typeof _sortOrder === 'number' ? _sortOrder : undefined;
+  return {
+    item: { ...rest, id: typeof rest.id === 'string' && rest.id ? rest.id : docId } as T,
+    sortOrder,
+  };
+}
+
+function sortRecords<T extends { id: string }>(
+  key: CollectionKey,
+  entries: Array<{ item: T; sortOrder: number | undefined }>
+): T[] {
+  const copy = [...entries];
+  if (key === 'blocks') {
+    copy.sort((a, b) => (a.sortOrder ?? 999999) - (b.sortOrder ?? 999999));
+  } else if (key === 'catalog') {
+    copy.sort((a, b) => (a.sortOrder ?? 999999) - (b.sortOrder ?? 999999));
+  } else if (key === 'cravings') {
+    copy.sort((a, b) => {
+      const isoA = (a.item as unknown as CravingItem).createdAtIso || '';
+      const isoB = (b.item as unknown as CravingItem).createdAtIso || '';
+      if (isoA !== isoB) return isoB.localeCompare(isoA);
+      return (b.sortOrder ?? 0) - (a.sortOrder ?? 0);
+    });
+  } else if (key === 'expenses') {
+    copy.sort((a, b) => {
+      const dateA = (a.item as unknown as ExpenseTicket).dateIso || '';
+      const dateB = (b.item as unknown as ExpenseTicket).dateIso || '';
+      if (dateA !== dateB) return dateB.localeCompare(dateA);
+      return (b.sortOrder ?? 0) - (a.sortOrder ?? 0);
+    });
+  } else {
+    // shopping list: newest / highest sortOrder first
+    copy.sort((a, b) => (b.sortOrder ?? 0) - (a.sortOrder ?? 0));
+  }
+  return copy.map((e) => e.item);
+}
+
+function defaultSortOrderForNewItem(key: CollectionKey, fallbackIndex: number): number {
+  const now = Date.now();
+  if (key === 'blocks') return now + fallbackIndex;
+  if (key === 'catalog') return -now - fallbackIndex; // New custom catalog items appear first
+  return now + fallbackIndex; // Shopping, cravings, expenses sorted descending
+}
+
+function initialSeedSortOrder(key: CollectionKey, index: number, total: number): number {
+  if (key === 'blocks' || key === 'catalog') return index;
+  return total - index;
 }
 
 interface AppContextValue {
@@ -180,15 +230,11 @@ interface AppContextValue {
   deleteExpense: (id: string) => void;
 
   // Sync / Firebase state
-  user: User | null;
-  authReady: boolean;
   isCloudSynced: boolean;
   syncBusy: boolean;
   syncError: string | null;
-  household: HouseholdInfo | null;
-  signInWithGoogle: () => Promise<void>;
-  signOutGoogle: () => Promise<void>;
-  joinHouseholdByCode: (rawCode: string) => Promise<boolean>;
+  firebaseProjectId: string;
+  retryCloudSync: () => Promise<void>;
   resetDemoData: () => void;
 }
 
@@ -207,6 +253,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     return saved;
   });
+
   const [catalog, setCatalog] = useState<CatalogItem[]>(() => {
     const saved = readLocal(STORAGE_KEYS.catalog, INITIAL_CATALOG);
     const alreadyMergedV2 = readLocal<boolean>(STORAGE_KEYS.catalogSeedV2, false);
@@ -224,6 +271,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     return saved;
   });
+
   const [cravings, setCravings] = useState<CravingItem[]>(() =>
     readLocal(STORAGE_KEYS.cravings, INITIAL_CRAVINGS)
   );
@@ -245,23 +293,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  // Firebase Auth & Household state
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState<boolean>(!isFirebaseConfigured);
-  const [household, setHousehold] = useState<HouseholdInfo | null>(null);
-  const [syncBusy, setSyncBusy] = useState<boolean>(false);
+  // Firebase direct real-time sync state
+  const [isCloudSynced, setIsCloudSynced] = useState<boolean>(false);
+  const [syncBusy, setSyncBusy] = useState<boolean>(isFirebaseConfigured);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncAttempt, setSyncAttempt] = useState<number>(0);
 
-  // Track which module docs already exist in Firestore so we choose updateDoc vs setDoc safely
-  const existingModulesRef = useRef<Record<ModuleName, boolean>>({
-    blocks: false,
-    catalog: false,
-    cravings: false,
-    shopping: false,
-    expenses: false,
+  // Cache _sortOrder per collection item id so single-doc edits preserve order without touching neighbors
+  const sortOrderMapRef = useRef<Record<CollectionKey, Map<string, number>>>({
+    blocks: new Map(),
+    catalog: new Map(),
+    cravings: new Map(),
+    shopping: new Map(),
+    expenses: new Map(),
   });
 
-  // Latest local refs for initial cloud seeding
+  // Latest local refs for initial cloud seeding if Firestore collections are empty
   const latestDataRef = useRef({ blocks, catalog, cravings, shoppingList, expenses });
   latestDataRef.current = { blocks, catalog, cravings, shoppingList, expenses };
 
@@ -283,305 +330,278 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => writeLocal(STORAGE_KEYS.expenses, expenses), [expenses]);
   useEffect(() => writeLocal(STORAGE_KEYS.member, activeMember), [activeMember]);
 
-  // Write helper to Firestore module document
-  const persistModuleToCloud = useCallback(
-    async <T,>(moduleName: ModuleName, nextItems: T[]) => {
-      if (!db || !user || !household) return;
-      const docPath = `households/${household.id}/modules/${moduleName}`;
-      const ref = doc(db, 'households', household.id, 'modules', moduleName);
-      const sanitized = sanitizeModuleItems(nextItems);
+  // Monitor browser online/offline state for accurate indicator in Walmart aisles
+  useEffect(() => {
+    const handleOffline = () => {
+      setIsCloudSynced(false);
+      setSyncError('Sin conexión a internet. Tus cambios se guardan localmente y se sincronizarán al volver la señal.');
+    };
+    const handleOnline = () => {
+      setSyncError(null);
+      setSyncAttempt((n) => n + 1);
+    };
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, []);
 
-      try {
-        if (existingModulesRef.current[moduleName]) {
-          await updateDoc(ref, {
-            items: sanitized,
-            updatedBy: user.uid,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await setDoc(ref, {
-            moduleType: moduleName,
-            householdId: household.id,
-            items: sanitized,
-            updatedBy: user.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          existingModulesRef.current[moduleName] = true;
+  // Item-level differential sync to Firestore so concurrent edits on different phones never overwrite each other
+  const syncCollectionDiff = useCallback(
+    async <T extends { id: string }>(
+      key: CollectionKey,
+      prevItems: T[],
+      nextItems: T[]
+    ) => {
+      if (!db) return;
+      const colName = COLLECTION_NAMES[key];
+      const orderMap = sortOrderMapRef.current[key];
+
+      const prevById = new Map(prevItems.map((item) => [item.id, item]));
+      const nextById = new Map(nextItems.map((item) => [item.id, item]));
+
+      const toUpsert: Array<{ item: T; sortOrder: number }> = [];
+      const toDelete: string[] = [];
+
+      nextItems.forEach((item, idx) => {
+        const existing = prevById.get(item.id);
+        if (!existing) {
+          const order = orderMap.get(item.id) ?? defaultSortOrderForNewItem(key, idx);
+          orderMap.set(item.id, order);
+          toUpsert.push({ item, sortOrder: order });
+        } else if (JSON.stringify(existing) !== JSON.stringify(item)) {
+          const order = orderMap.get(item.id) ?? defaultSortOrderForNewItem(key, idx);
+          orderMap.set(item.id, order);
+          toUpsert.push({ item, sortOrder: order });
         }
-      } catch (err) {
-        setSyncError('No se pudo guardar en la nube. Tus cambios siguen guardados localmente.');
-        handleFirestoreError(err, OperationType.WRITE, docPath);
-      }
-    },
-    [household, user]
-  );
-
-  // Create a brand new household + seed current local data into Firestore
-  const bootstrapHousehold = useCallback(
-    async (currentUser: User, preferredMember: GroupMember): Promise<string> => {
-      if (!db) throw new Error('Firestore not initialized');
-      const householdId = generateHouseholdId();
-      const joinCode = generateJoinCode();
-
-      // Step 1: Atomic batch creating household + joinCode (validates existsAfter/getAfter in rules)
-      const batch1 = writeBatch(db);
-      const householdRef = doc(db, 'households', householdId);
-      const joinCodeRef = doc(db, 'joinCodes', joinCode);
-
-      batch1.set(householdRef, {
-        name: 'Depto Orlando - Celebration Suites',
-        ownerId: currentUser.uid,
-        joinCode,
-        memberUids: [currentUser.uid],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
 
-      batch1.set(joinCodeRef, {
-        householdId,
-        ownerId: currentUser.uid,
-        createdAt: serverTimestamp(),
+      prevItems.forEach((item) => {
+        if (!nextById.has(item.id)) {
+          toDelete.push(item.id);
+          orderMap.delete(item.id);
+        }
       });
+
+      if (toUpsert.length === 0 && toDelete.length === 0) return;
 
       try {
-        await batch1.commit();
+        const totalOps = toUpsert.length + toDelete.length;
+        if (totalOps === 1) {
+          if (toUpsert.length === 1) {
+            const { item, sortOrder } = toUpsert[0];
+            const payload = sanitizeDocumentData({
+              ...item,
+              _sortOrder: sortOrder,
+            });
+            await setDoc(doc(db, colName, item.id), {
+              ...payload,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await deleteDoc(doc(db, colName, toDelete[0]));
+          }
+        } else {
+          // Chunk into batches of 400 (well under Firestore's 500-write batch limit)
+          const ops: Array<
+            | { type: 'set'; item: T; sortOrder: number }
+            | { type: 'delete'; id: string }
+          > = [
+            ...toUpsert.map((u) => ({ type: 'set' as const, item: u.item, sortOrder: u.sortOrder })),
+            ...toDelete.map((id) => ({ type: 'delete' as const, id })),
+          ];
+
+          for (let i = 0; i < ops.length; i += 400) {
+            const chunk = ops.slice(i, i + 400);
+            const batch = writeBatch(db);
+            for (const op of chunk) {
+              if (op.type === 'set') {
+                const payload = sanitizeDocumentData({
+                  ...op.item,
+                  _sortOrder: op.sortOrder,
+                });
+                batch.set(doc(db, colName, op.item.id), {
+                  ...payload,
+                  updatedAt: serverTimestamp(),
+                });
+              } else {
+                batch.delete(doc(db, colName, op.id));
+              }
+            }
+            await batch.commit();
+          }
+        }
+        setIsCloudSynced(true);
+        setSyncError(null);
       } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `households/${householdId}`);
+        logFirestoreError(err, OperationType.WRITE, colName);
+        setIsCloudSynced(false);
+        setSyncError(
+          'No se pudo guardar en Firebase ahora (respaldo local activo en este dispositivo).'
+        );
       }
-
-      // Step 2: Create member record + seed all 5 module docs (Master Gate get() now succeeds!)
-      const batch2 = writeBatch(db);
-      const memberRef = doc(db, 'households', householdId, 'members', currentUser.uid);
-      batch2.set(memberRef, {
-        uid: currentUser.uid,
-        householdId,
-        groupMember: preferredMember,
-        role: 'owner',
-        joinedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      const current = latestDataRef.current;
-      const modulePayloads: Array<[ModuleName, unknown[]]> = [
-        ['blocks', current.blocks],
-        ['catalog', current.catalog],
-        ['cravings', current.cravings],
-        ['shopping', current.shoppingList],
-        ['expenses', current.expenses],
-      ];
-
-      for (const [mod, items] of modulePayloads) {
-        batch2.set(doc(db, 'households', householdId, 'modules', mod), {
-          moduleType: mod,
-          householdId,
-          items: sanitizeModuleItems(items),
-          updatedBy: currentUser.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      try {
-        await batch2.commit();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `households/${householdId}/modules`);
-      }
-
-      return householdId;
     },
     []
   );
 
-  // Listen to Firebase Auth state and connect user profile + household
+  // Connect directly to outlets-lore Firestore collections on mount + seed initial data once if empty
   useEffect(() => {
     const firestore = db;
-    if (!auth || !firestore) {
-      setAuthReady(true);
+    if (!firestore) {
+      setSyncBusy(false);
+      setIsCloudSynced(false);
       return;
     }
 
-    const unsubAuth = onAuthStateChanged(auth, async (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
-      setSyncError(null);
-
-      if (!firebaseUser) {
-        setHousehold(null);
-        return;
-      }
-
-      setSyncBusy(true);
-      const userPath = `users/${firebaseUser.uid}`;
-      try {
-        const userRef = doc(firestore, 'users', firebaseUser.uid);
-        const userSnap = await getDoc(userRef);
-
-        let targetHouseholdId: string | undefined;
-        let preferredMember: GroupMember = activeMember;
-
-        if (userSnap.exists()) {
-          const data = userSnap.data();
-          if (data.groupMember) {
-            preferredMember = data.groupMember as GroupMember;
-            setActiveMemberState(preferredMember);
-          }
-          if (typeof data.activeHouseholdId === 'string' && data.activeHouseholdId.length > 0) {
-            targetHouseholdId = data.activeHouseholdId;
-          }
-        } else {
-          await setDoc(userRef, {
-            uid: firebaseUser.uid,
-            groupMember: preferredMember,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        // Verify existing household still exists and user is member
-        if (targetHouseholdId) {
-          try {
-            const hSnap = await getDoc(doc(firestore, 'households', targetHouseholdId));
-            if (!hSnap.exists()) {
-              targetHouseholdId = undefined;
-            }
-          } catch {
-            targetHouseholdId = undefined;
-          }
-        }
-
-        if (!targetHouseholdId) {
-          targetHouseholdId = await bootstrapHousehold(firebaseUser, preferredMember);
-          await updateDoc(userRef, {
-            activeHouseholdId: targetHouseholdId,
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        setHousehold({
-          id: targetHouseholdId,
-          name: 'Depto Orlando - Celebration Suites',
-          joinCode: '',
-          ownerId: firebaseUser.uid,
-          memberCount: 1,
-        });
-      } catch (err) {
-        setSyncError('No se pudo sincronizar la cuenta con Firebase.');
-        console.error('Household bootstrap error:', err);
-        try {
-          handleFirestoreError(err, OperationType.GET, userPath);
-        } catch {
-          // Keep app usable in local mode instead of crashing during auth boot
-        }
-      } finally {
-        setSyncBusy(false);
-      }
-    });
-
-    return () => unsubAuth();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Subscribe to real-time Firestore updates for household + 5 modules
-  useEffect(() => {
-    const firestore = db;
-    if (!firestore || !user || !household?.id) return;
-    const hId = household.id;
-
+    let cancelled = false;
     const unsubs: Array<() => void> = [];
 
-    // 1. Household metadata listener
-    const householdPath = `households/${hId}`;
-    unsubs.push(
-      onSnapshot(
-        doc(firestore, 'households', hId),
-        (snap) => {
-          if (snap.exists()) {
-            const data = snap.data();
-            setHousehold((prev) => ({
-              id: hId,
-              name: typeof data.name === 'string' ? data.name : prev?.name || 'Depto Orlando',
-              joinCode: typeof data.joinCode === 'string' ? data.joinCode : prev?.joinCode || '',
-              ownerId: typeof data.ownerId === 'string' ? data.ownerId : prev?.ownerId || '',
-              memberCount: Array.isArray(data.memberUids) ? data.memberUids.length : 1,
-            }));
-          }
-        },
-        (err) => {
-          setSyncError('Error escuchando datos del grupo.');
-          handleFirestoreError(err, OperationType.GET, householdPath);
-        }
-      )
-    );
+    const startSync = async () => {
+      setSyncBusy(true);
+      setSyncError(null);
 
-    // 2. Five module document listeners
-    const subscribeModule = <T,>(
-      mod: ModuleName,
-      setter: React.Dispatch<React.SetStateAction<T[]>>
-    ) => {
-      const modPath = `households/${hId}/modules/${mod}`;
-      const unsub = onSnapshot(
-        doc(firestore, 'households', hId, 'modules', mod),
-        (snap) => {
-          if (snap.exists()) {
-            existingModulesRef.current[mod] = true;
-            const data = snap.data();
-            if (Array.isArray(data.items)) {
-              setter(data.items as T[]);
+      try {
+        // 1. Seed initial collections once if this Firebase project doesn't have super_morfi_* data yet
+        const metaRef = doc(firestore, COLLECTIONS.meta, 'seed_state');
+        const metaSnap = await getDoc(metaRef);
+
+        if (!metaSnap.exists() && !cancelled) {
+          const current = latestDataRef.current;
+          const seeds: Array<{ key: CollectionKey; items: Array<{ id: string }> }> = [
+            { key: 'blocks', items: current.blocks },
+            { key: 'catalog', items: current.catalog },
+            { key: 'shopping', items: current.shoppingList },
+            { key: 'cravings', items: current.cravings },
+            { key: 'expenses', items: current.expenses },
+          ];
+
+          const batch = writeBatch(firestore);
+          for (const seed of seeds) {
+            const colName = COLLECTION_NAMES[seed.key];
+            const existingSnap = await getDocs(collection(firestore, colName));
+            if (existingSnap.empty) {
+              const total = seed.items.length;
+              seed.items.forEach((item, idx) => {
+                const order = initialSeedSortOrder(seed.key, idx, total);
+                sortOrderMapRef.current[seed.key].set(item.id, order);
+                const payload = sanitizeDocumentData({
+                  ...item,
+                  _sortOrder: order,
+                });
+                batch.set(doc(firestore, colName, item.id), {
+                  ...payload,
+                  updatedAt: serverTimestamp(),
+                });
+              });
             }
-          } else {
-            existingModulesRef.current[mod] = false;
           }
-        },
-        (err) => {
-          setSyncError(`Error sincronizando módulo ${mod}.`);
-          handleFirestoreError(err, OperationType.GET, modPath);
+          batch.set(metaRef, {
+            seeded: true,
+            version: 1,
+            app: 'super_morfi_disney',
+            seededAt: serverTimestamp(),
+          });
+          await batch.commit();
         }
-      );
-      unsubs.push(unsub);
+
+        if (cancelled) return;
+
+        // 2. Attach real-time listeners to all 5 app-specific collections
+        const attachListener = <T extends { id: string }>(
+          key: CollectionKey,
+          setter: React.Dispatch<React.SetStateAction<T[]>>
+        ) => {
+          const colName = COLLECTION_NAMES[key];
+          const unsub = onSnapshot(
+            collection(firestore, colName),
+            (snap) => {
+              const orderMap = sortOrderMapRef.current[key];
+              const entries = snap.docs.map((d) => {
+                const parsed = stripMetaFields<T>(
+                  d.data() as Record<string, unknown>,
+                  d.id
+                );
+                if (typeof parsed.sortOrder === 'number') {
+                  orderMap.set(parsed.item.id, parsed.sortOrder);
+                }
+                return parsed;
+              });
+
+              const sorted = sortRecords<T>(key, entries);
+
+              // Preserve upgrade if cloud still had untouched legacy 2-block schedule
+              if (
+                key === 'blocks' &&
+                isLegacyTwoBlockSchedule(sorted as unknown as ShoppingBlock[])
+              ) {
+                setter(INITIAL_BLOCKS as unknown as T[]);
+                void syncCollectionDiff(
+                  'blocks',
+                  sorted as unknown as ShoppingBlock[],
+                  INITIAL_BLOCKS
+                );
+              } else {
+                setter(sorted);
+              }
+
+              setIsCloudSynced(navigator.onLine);
+              setSyncBusy(false);
+              setSyncError(null);
+            },
+            (err) => {
+              logFirestoreError(err, OperationType.LIST, colName);
+              setIsCloudSynced(false);
+              setSyncBusy(false);
+              setSyncError(
+                'Sin sincronización en vivo con Firebase. Tus datos siguen guardados localmente.'
+              );
+            }
+          );
+          unsubs.push(unsub);
+        };
+
+        attachListener<ShoppingBlock>('blocks', setBlocks);
+        attachListener<CatalogItem>('catalog', setCatalog);
+        attachListener<ShoppingListItem>('shopping', setShoppingList);
+        attachListener<CravingItem>('cravings', setCravings);
+        attachListener<ExpenseTicket>('expenses', setExpenses);
+      } catch (err) {
+        if (!cancelled) {
+          logFirestoreError(err, OperationType.GET, COLLECTIONS.meta);
+          setIsCloudSynced(false);
+          setSyncBusy(false);
+          setSyncError(
+            'Modo sin conexión: usando respaldo local (localStorage). Tocá "Reintentar" cuando vuelva internet.'
+          );
+        }
+      }
     };
 
-    // Special handling for blocks: upgrade untouched legacy 2-block cloud doc to the 3-block 11-day schedule once
-    const blocksPath = `households/${hId}/modules/blocks`;
-    unsubs.push(
-      onSnapshot(
-        doc(firestore, 'households', hId, 'modules', 'blocks'),
-        (snap) => {
-          if (snap.exists()) {
-            existingModulesRef.current.blocks = true;
-            const data = snap.data();
-            if (Array.isArray(data.items)) {
-              const cloudBlocks = data.items as ShoppingBlock[];
-              if (isLegacyTwoBlockSchedule(cloudBlocks)) {
-                setBlocks(INITIAL_BLOCKS);
-                void updateDoc(doc(firestore, 'households', hId, 'modules', 'blocks'), {
-                  items: sanitizeModuleItems(INITIAL_BLOCKS),
-                  updatedBy: user.uid,
-                  updatedAt: serverTimestamp(),
-                }).catch(() => {});
-              } else {
-                setBlocks(cloudBlocks);
-              }
-            }
-          } else {
-            existingModulesRef.current.blocks = false;
-          }
-        },
-        (err) => {
-          setSyncError('Error sincronizando módulo blocks.');
-          handleFirestoreError(err, OperationType.GET, blocksPath);
-        }
-      )
-    );
-    subscribeModule<CatalogItem>('catalog', setCatalog);
-    subscribeModule<CravingItem>('cravings', setCravings);
-    subscribeModule<ShoppingListItem>('shopping', setShoppingList);
-    subscribeModule<ExpenseTicket>('expenses', setExpenses);
+    void startSync();
 
     return () => {
+      cancelled = true;
       for (const unsub of unsubs) unsub();
     };
-  }, [household?.id, user]);
+  }, [syncAttempt, syncCollectionDiff]);
+
+  const retryCloudSync = useCallback(async () => {
+    setSyncBusy(true);
+    setSyncError(null);
+    const ok = await testFirestoreConnection();
+    if (!ok) {
+      setSyncBusy(false);
+      setIsCloudSynced(false);
+      setSyncError(
+        'Todavía sin acceso a Firestore. Revisá la conexión a internet o las reglas del proyecto.'
+      );
+      return;
+    }
+    setSyncAttempt((n) => n + 1);
+    showToast('Sincronización en tiempo real reconectada');
+  }, [showToast]);
 
   // Keep activeBlockId valid if blocks change from cloud
   useEffect(() => {
@@ -593,123 +613,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const setActiveMember = useCallback(
     (member: GroupMember) => {
       setActiveMemberState(member);
-      if (db && user) {
-        updateDoc(doc(db, 'users', user.uid), {
-          groupMember: member,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
-        if (household?.id) {
-          updateDoc(doc(db, 'households', household.id, 'members', user.uid), {
-            groupMember: member,
-            updatedAt: serverTimestamp(),
-          }).catch(() => {});
-        }
-      }
       showToast(`Perfil activo: ${member}`);
     },
-    [household?.id, showToast, user]
-  );
-
-  const signInWithGoogle = useCallback(async () => {
-    if (!auth) {
-      setSyncError('Firebase no está configurado en este entorno.');
-      return;
-    }
-    setSyncBusy(true);
-    setSyncError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-      showToast('Sesión iniciada y sincronizada en tiempo real');
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Error al iniciar sesión';
-      if (!message.includes('popup-closed-by-user')) {
-        setSyncError('No se pudo iniciar sesión con Google. Probá de nuevo.');
-      }
-    } finally {
-      setSyncBusy(false);
-    }
-  }, [showToast]);
-
-  const signOutGoogle = useCallback(async () => {
-    if (!auth) return;
-    await signOut(auth);
-    setHousehold(null);
-    showToast('Sesión cerrada (respaldo local activo)');
-  }, [showToast]);
-
-  const joinHouseholdByCode = useCallback(
-    async (rawCode: string): Promise<boolean> => {
-      if (!db || !user) {
-        setSyncError('Primero iniciá sesión con Google para unirte al grupo.');
-        return false;
-      }
-      const code = rawCode.trim().toUpperCase();
-      if (!/^[A-Z0-9-]{6,20}$/.test(code)) {
-        setSyncError('Código inválido. Revisá letras y guiones (ej: ORL-XXXX-XXXX).');
-        return false;
-      }
-
-      setSyncBusy(true);
-      setSyncError(null);
-      const firestore = db;
-      try {
-        const codeSnap = await getDoc(doc(firestore, 'joinCodes', code));
-        if (!codeSnap.exists()) {
-          setSyncError('No encontramos un depto con ese código. Verificalo con quien creó el grupo.');
-          return false;
-        }
-        const targetHouseholdId = codeSnap.data().householdId as string;
-
-        // Try adding current user to household memberUids (if not already a member)
-        let alreadyMember = false;
-        try {
-          const existingSnap = await getDoc(doc(firestore, 'households', targetHouseholdId));
-          if (existingSnap.exists()) {
-            alreadyMember = true;
-          }
-        } catch {
-          alreadyMember = false;
-        }
-
-        if (!alreadyMember) {
-          await updateDoc(doc(firestore, 'households', targetHouseholdId), {
-            memberUids: arrayUnion(user.uid),
-            updatedAt: serverTimestamp(),
-          });
-
-          await setDoc(doc(firestore, 'households', targetHouseholdId, 'members', user.uid), {
-            uid: user.uid,
-            householdId: targetHouseholdId,
-            groupMember: activeMember,
-            role: 'member',
-            joinedAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        await updateDoc(doc(firestore, 'users', user.uid), {
-          activeHouseholdId: targetHouseholdId,
-          updatedAt: serverTimestamp(),
-        });
-
-        setHousehold({
-          id: targetHouseholdId,
-          name: 'Depto Orlando - Celebration Suites',
-          joinCode: code,
-          ownerId: '',
-          memberCount: 2,
-        });
-        showToast('Te uniste al depto compartido en tiempo real');
-        return true;
-      } catch (err) {
-        setSyncError('No pudimos unirte con ese código. Revisá que el grupo tenga lugar disponible.');
-        console.error(err);
-        return false;
-      } finally {
-        setSyncBusy(false);
-      }
-    },
-    [activeMember, showToast, user]
+    [showToast]
   );
 
   // ======================== MUTATION HELPERS ========================
@@ -717,55 +623,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (updater: (prev: ShoppingBlock[]) => ShoppingBlock[]) => {
       setBlocks((prev) => {
         const next = updater(prev);
-        void persistModuleToCloud('blocks', next);
+        void syncCollectionDiff('blocks', prev, next);
         return next;
       });
     },
-    [persistModuleToCloud]
+    [syncCollectionDiff]
   );
 
   const commitCatalog = useCallback(
     (updater: (prev: CatalogItem[]) => CatalogItem[]) => {
       setCatalog((prev) => {
         const next = updater(prev);
-        void persistModuleToCloud('catalog', next);
+        void syncCollectionDiff('catalog', prev, next);
         return next;
       });
     },
-    [persistModuleToCloud]
+    [syncCollectionDiff]
   );
 
   const commitShopping = useCallback(
     (updater: (prev: ShoppingListItem[]) => ShoppingListItem[]) => {
       setShoppingList((prev) => {
         const next = updater(prev);
-        void persistModuleToCloud('shopping', next);
+        void syncCollectionDiff('shopping', prev, next);
         return next;
       });
     },
-    [persistModuleToCloud]
+    [syncCollectionDiff]
   );
 
   const commitCravings = useCallback(
     (updater: (prev: CravingItem[]) => CravingItem[]) => {
       setCravings((prev) => {
         const next = updater(prev);
-        void persistModuleToCloud('cravings', next);
+        void syncCollectionDiff('cravings', prev, next);
         return next;
       });
     },
-    [persistModuleToCloud]
+    [syncCollectionDiff]
   );
 
   const commitExpenses = useCallback(
     (updater: (prev: ExpenseTicket[]) => ExpenseTicket[]) => {
       setExpenses((prev) => {
         const next = updater(prev);
-        void persistModuleToCloud('expenses', next);
+        void syncCollectionDiff('expenses', prev, next);
         return next;
       });
     },
-    [persistModuleToCloud]
+    [syncCollectionDiff]
   );
 
   // ======================== PLANNER ACTIONS ========================
@@ -945,6 +851,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     lorenaSafe: c.lorenaSafe,
                     storage: c.storage,
                     prep: c.prep,
+                    unitNote: c.unitNote,
+                    yieldLabel: inferYieldLabel(c),
                   });
                 }
               }
@@ -1276,6 +1184,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const resetDemoData = useCallback(() => {
+    // Reset sort order maps for clean deterministic ordering
+    (['blocks', 'catalog', 'shopping', 'cravings', 'expenses'] as CollectionKey[]).forEach(
+      (k) => sortOrderMapRef.current[k].clear()
+    );
+    INITIAL_BLOCKS.forEach((b, i) => sortOrderMapRef.current.blocks.set(b.id, i));
+    INITIAL_CATALOG.forEach((c, i) => sortOrderMapRef.current.catalog.set(c.id, i));
+    INITIAL_SHOPPING_LIST.forEach((s, i) =>
+      sortOrderMapRef.current.shopping.set(s.id, INITIAL_SHOPPING_LIST.length - i)
+    );
+    INITIAL_CRAVINGS.forEach((c, i) =>
+      sortOrderMapRef.current.cravings.set(c.id, INITIAL_CRAVINGS.length - i)
+    );
+    INITIAL_EXPENSES.forEach((e, i) =>
+      sortOrderMapRef.current.expenses.set(e.id, INITIAL_EXPENSES.length - i)
+    );
+
     commitBlocks(() => INITIAL_BLOCKS);
     commitCatalog(() => INITIAL_CATALOG);
     commitCravings(() => INITIAL_CRAVINGS);
@@ -1323,15 +1247,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       deleteCraving,
       addExpense,
       deleteExpense,
-      user,
-      authReady,
-      isCloudSynced: Boolean(user && household?.id),
+      isCloudSynced,
       syncBusy,
       syncError,
-      household,
-      signInWithGoogle,
-      signOutGoogle,
-      joinHouseholdByCode,
+      firebaseProjectId: FIREBASE_PROJECT_ID,
+      retryCloudSync,
       resetDemoData,
     }),
     [
@@ -1370,14 +1290,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       deleteCraving,
       addExpense,
       deleteExpense,
-      user,
-      authReady,
+      isCloudSynced,
       syncBusy,
       syncError,
-      household,
-      signInWithGoogle,
-      signOutGoogle,
-      joinHouseholdByCode,
+      retryCloudSync,
       resetDemoData,
     ]
   );

@@ -1,13 +1,9 @@
 import React, { useState } from 'react';
 import {
-  Check,
   Cloud,
   CloudOff,
-  Copy,
-  LogIn,
-  LogOut,
+  RefreshCw,
   RotateCcw,
-  Users,
   X,
 } from 'lucide-react';
 import { GROUP_MEMBERS } from '../types';
@@ -23,44 +19,17 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose }) => {
   const {
     activeMember,
     setActiveMember,
-    user,
     isCloudSynced,
     syncBusy,
     syncError,
-    household,
-    signInWithGoogle,
-    signOutGoogle,
-    joinHouseholdByCode,
+    firebaseProjectId,
+    retryCloudSync,
     resetDemoData,
-    showToast,
   } = useAppStore();
 
-  const [joinInput, setJoinInput] = useState('');
-  const [copied, setCopied] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
   if (!open) return null;
-
-  const handleCopyCode = async () => {
-    if (!household?.joinCode) return;
-    try {
-      await navigator.clipboard.writeText(household.joinCode);
-      setCopied(true);
-      showToast('Código del depto copiado');
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      showToast(`Código: ${household.joinCode}`);
-    }
-  };
-
-  const handleJoinSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!joinInput.trim()) return;
-    const ok = await joinHouseholdByCode(joinInput);
-    if (ok) {
-      setJoinInput('');
-    }
-  };
 
   return (
     <div
@@ -143,8 +112,8 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose }) => {
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
                   {isCloudSynced
-                    ? 'Conectado en vivo con Firestore. Lo que tildes en Walmart se actualiza al instante en los otros celulares.'
-                    : 'Ahora estás usando respaldo automático en este dispositivo. Conectá Google para sincronizar los 4 celulares.'}
+                    ? 'Conectado en vivo con Firestore. Lo que tildes en Walmart, antojos o gastos se actualiza al instante en los 4 celulares.'
+                    : 'Respaldo local activo en este dispositivo. Apenas haya conexión se sincroniza automáticamente con el grupo.'}
                 </p>
               </div>
               <div className="shrink-0 text-slate-500 pt-0.5">
@@ -162,90 +131,31 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose }) => {
               </div>
             )}
 
-            {!user ? (
-              <button
-                type="button"
-                disabled={syncBusy}
-                onClick={signInWithGoogle}
-                className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#0057B8] text-white text-sm font-semibold hover:bg-[#004494] disabled:opacity-60 transition-colors flex items-center justify-center gap-2"
-              >
-                <LogIn className="w-4 h-4" />
-                {syncBusy ? 'Conectando...' : 'Conectar con Google para sincronizar'}
-              </button>
-            ) : (
-              <div className="space-y-4">
-                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-xs text-slate-500">Cuenta conectada</p>
-                      <p className="text-sm font-semibold text-slate-900 truncate">
-                        {user.displayName || user.email}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={signOutGoogle}
-                      className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1.5 shrink-0"
-                    >
-                      <LogOut className="w-3.5 h-3.5" />
-                      Salir
-                    </button>
-                  </div>
-
-                  {household?.joinCode && (
-                    <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-3">
-                      <div>
-                        <p className="text-xs text-slate-500">
-                          Código del depto para compartir con el grupo
-                        </p>
-                        <p className="font-mono text-base font-semibold text-slate-900 tracking-wide mt-0.5">
-                          {household.joinCode}
-                        </p>
-                        <p className="text-xs text-slate-500 mt-0.5 inline-flex items-center gap-1">
-                          <Users className="w-3.5 h-3.5" />
-                          {household.memberCount} {household.memberCount === 1 ? 'cuenta conectada' : 'cuentas conectadas'}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleCopyCode}
-                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5 shrink-0"
-                      >
-                        {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                        {copied ? 'Copiado' : 'Copiar'}
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* Join another household via invite code */}
-                <form onSubmit={handleJoinSubmit} className="space-y-2">
-                  <label
-                    htmlFor="join-code-input"
-                    className="block text-xs font-medium text-slate-700"
-                  >
-                    ¿Ya te pasaron un código de grupo? Uníte acá:
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      id="join-code-input"
-                      type="text"
-                      value={joinInput}
-                      onChange={(e) => setJoinInput(e.target.value.toUpperCase())}
-                      placeholder="Ej: ORL-7K9P-2M4X"
-                      className="flex-1 min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-[#0057B8]"
-                    />
-                    <button
-                      type="submit"
-                      disabled={syncBusy || !joinInput.trim()}
-                      className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-                    >
-                      Unirme
-                    </button>
-                  </div>
-                </form>
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate-500">Proyecto Firebase</span>
+                <span className="font-mono font-semibold text-slate-900">
+                  {firebaseProjectId}
+                </span>
               </div>
-            )}
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate-500">Respaldo sin conexión</span>
+                <span className="font-medium text-emerald-700">
+                  Activo (localStorage)
+                </span>
+              </div>
+              {!isCloudSynced && (
+                <button
+                  type="button"
+                  disabled={syncBusy}
+                  onClick={() => void retryCloudSync()}
+                  className="w-full min-h-[44px] mt-1 px-4 py-2.5 rounded-xl bg-[#0057B8] text-white text-xs font-semibold hover:bg-[#004494] disabled:opacity-60 transition-colors flex items-center justify-center gap-2"
+                >
+                  <RefreshCw className={`w-4 h-4 ${syncBusy ? 'animate-spin' : ''}`} />
+                  {syncBusy ? 'Conectando...' : 'Reintentar sincronización'}
+                </button>
+              )}
+            </div>
           </section>
 
           <hr className="border-slate-200" />
@@ -257,7 +167,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose }) => {
                 Restaurar catálogo y bloques de ejemplo
               </p>
               <p className="text-xs text-slate-500">
-                Vuelve a cargar los 36 productos base de Walmart y las Compras 1 y 2.
+                Vuelve a cargar los 38 productos base de Walmart y las Compras 1, 2 y 3 (11 días).
               </p>
             </div>
             {!confirmReset ? (
